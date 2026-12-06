@@ -98,6 +98,73 @@ def test_undo_batch1_rolls_back_because_later_batch_drives_price_negative(db_pat
     ]
 
 
+def test_undo_rollback_reports_first_error_batch(db_path):
+    """The rollback payload names the FIRST failing batch and its negatives."""
+    result, _ = recovery.undo_batch(db_path, 1)
+    assert result["status"] == "rolled_back"
+    feb = result["first_error_batch"]
+    assert feb["batch_id"] == 2
+    assert "促销回调" in feb["title"]
+    assert feb["negative_prices"] == result["negative_prices"]
+    lamp = feb["negative_prices"][0]
+    assert lamp["product_id"] == 5 and lamp["sku"] == "LMP-005"
+    assert lamp["price_cents"] == -1500
+    assert result["snapshot_batch_id"] == 3
+    assert result["undo_quota_consumed"] is False
+
+
+def test_undo_first_negative_survives_a_later_set_that_covers_it(db_path):
+    """Regression for the missed negative: a later SET repairs the final price
+    but the per-batch replay must still fail at the earlier negative batch."""
+    cover = db.create_batch(
+        db_path, title="流水里后补的台灯设价", mode="set",
+        product_ids=[5], amount_cents=5000,
+    )
+    assert cover["batch_id"] == 4
+
+    result, status = recovery.undo_batch(db_path, 1)
+    assert status == 200 and result["status"] == "rolled_back"
+    # The negative is reached right after batch 2 (lamp: 4500 - 6000), while
+    # batch 4's SET to 5000 would make the final state look healthy.
+    assert result["first_error_batch"]["batch_id"] == 2
+    lamp = result["first_error_batch"]["negative_prices"][0]
+    assert lamp["product_id"] == 5
+    assert lamp["price_cents"] == -1500
+
+    # Rollback writes nothing: the covering set stays as the current lamp
+    # price, every batch remains committed and no success is cached.
+    assert prices(db_path) == {1: 2700, 2: 9200, 3: 16900, 4: 12900, 5: 5000}
+    snapshot = db.state_snapshot(db_path)
+    assert all(b["status"] == "committed" for b in snapshot["batches"])
+    assert snapshot["undo_success_batch_id"] is None
+
+    # The failed attempt did not consume the one-success allowance: undoing
+    # batch 2 now succeeds (batch 1's lamp +5000 remains and the last lamp
+    # instruction is the covering SET).
+    second, second_status = recovery.undo_batch(db_path, 2)
+    assert second_status == 200 and second["status"] == "success"
+    assert second["snapshot_batch_id"] == 4
+    before_by_id = {p["id"]: p["price_cents"] for p in second["before_products"]}
+    after_by_id = {p["id"]: p["price_cents"] for p in second["after_products"]}
+    assert before_by_id[5] == 5000
+    assert after_by_id[5] == 5000
+
+
+def test_replay_with_first_negative_checks_every_batch_boundary(db_path):
+    conn = db.connect(db_path)
+    try:
+        final, failure = db.replay_with_first_negative(
+            conn, exclude_batch_id=1, product_rows=db.products(conn)
+        )
+        assert failure is not None
+        assert failure["batch_id"] == 2
+        assert failure["negative_prices"][0]["price_cents"] == -1500
+        # Replay continued to the end; batch 3 does not touch the lamp.
+        assert final[5] == -1500
+    finally:
+        conn.close()
+
+
 def test_only_one_successful_undo_in_sample_db(db_path):
     r1, _ = recovery.undo_batch(db_path, 2)
     assert r1["status"] == "success"
@@ -154,6 +221,14 @@ def test_batches_submitted_during_recovery_are_included(db_path):
     # and earphones; batch 4 (during undo) sets speaker 20000 -> final 20000.
     assert prices(db_path)[3] == 20000
     assert prices(db_path)[5] == 9500
+    # The receipt's before/after prices must share the same cutoff batch: both
+    # include the mid-recovery batch #4 in the frozen ledger.
+    before_by_id = {p["id"]: p["price_cents"] for p in result["before_products"]}
+    after_by_id = {p["id"]: p["price_cents"] for p in result["after_products"]}
+    assert before_by_id[3] == 20000
+    assert after_by_id[3] == 20000
+    assert before_by_id[5] == 3500   # seed current lamp after batches 1+2
+    assert after_by_id[5] == 9500    # skipping batch 2 removes its -6000
 
 
 def test_mid_recovery_batch_valid_then_replay_negative(db_path):

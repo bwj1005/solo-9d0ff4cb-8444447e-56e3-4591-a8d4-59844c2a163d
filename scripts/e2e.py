@@ -69,7 +69,10 @@ def scenario_rollback() -> None:
     code, body = call("POST", "/api/undo/1")
     print("\n== 撤销批次 #1（误提交；后续批次已依赖其涨价）==")
     print("HTTP", code, json.dumps(
-        {k: body.get(k) for k in ("status", "message", "negative_prices")},
+        {k: body.get(k) for k in (
+            "status", "message", "negative_prices", "first_error_batch",
+            "snapshot_batch_id", "undo_quota_consumed",
+        )},
         ensure_ascii=False, indent=2))
     _, after = call("GET", "/api/state")
     unchanged = before == {p["id"]: p["current_price_cents"] for p in after["products"]}

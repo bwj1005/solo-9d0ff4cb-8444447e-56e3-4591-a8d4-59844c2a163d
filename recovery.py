@@ -4,8 +4,12 @@ An undo is a recalculation, not a deletion.  The effective transaction freezes
 the ledger at the moment it starts: every batch committed by then is replayed,
 including batches submitted while the recovery was calculating.  The selected
 batch is skipped and all other batches are applied with their original
-instructions.  If any product ends up negative, the whole recovery is rolled
-back and the current prices and adjustment ledger are left untouched.
+instructions **in ledger order, one batch at a time**.  Negativity is checked
+after every batch boundary: the first batch that produces any negative price
+fails the whole recovery, even if a later batch's ``set`` instruction would
+overwrite that negative price.  On failure the whole recovery is rolled back
+and the current prices and adjustment ledger are left untouched; the attempt
+does not consume the one successful-undo allowance.
 
 The sample database allows only one successful undo.  Re-submitting the same
 batch returns the first successful result from the cache; any other batch is
@@ -125,8 +129,14 @@ def undo_batch(
                     },
                     http_status=409,
                 )
-        provisional = db.replay_prices(conn, exclude_batch_id=batch_id)
-        negatives = db.negative_prices(provisional, db.products(conn))
+        # Provisional sequential recalculation (read-only).  The authoritative
+        # per-batch check runs again inside the effective transaction against
+        # the frozen snapshot, because batches may be committed during the
+        # pause below.
+        provisional_rows = db.products(conn)
+        db.replay_with_first_negative(
+            conn, exclude_batch_id=batch_id, product_rows=provisional_rows
+        )
         start_max_batch_id = int(
             conn.execute("SELECT COALESCE(MAX(id), 0) AS m FROM batches").fetchone()["m"]
         )
@@ -171,26 +181,44 @@ def undo_batch(
             product_rows = db.products(conn)
             # The snapshot is frozen here, inside the write transaction.  All
             # batches submitted during the calculation are committed and thus
-            # included; the selected batch is skipped.
+            # included; the selected batch is skipped.  The replay is checked
+            # at every batch boundary so a negative reached at an earlier
+            # batch cannot be concealed by a later SET that repairs it.
             snapshot_batch_id = int(
                 conn.execute("SELECT COALESCE(MAX(id), 0) AS m FROM batches").fetchone()["m"]
             )
-            after = db.replay_prices(
-                conn, max_batch_id=snapshot_batch_id, exclude_batch_id=batch_id
+            after, first_failure = db.replay_with_first_negative(
+                conn,
+                max_batch_id=snapshot_batch_id,
+                exclude_batch_id=batch_id,
+                product_rows=product_rows,
             )
-            negative = db.negative_prices(after, product_rows)
-            if negative:
+            if first_failure is not None:
+                error_batch_id = int(first_failure["batch_id"])
+                error_batch_title = first_failure["title"]
+                negative = first_failure["negative_prices"]
                 message = (
-                    "撤销整批退回：略过选中批次后，按生效时已提交的记录重算出现负价。"
-                    "现价与调价流水保持原样。"
+                    "撤销整批退回：略过选中批次后，按撤销生效前已提交的调价顺序逐批重算，"
+                    f"在首个出错批次 #{error_batch_id}《{error_batch_title}》重算后出现负价；"
+                    "即使后续批次的设价能把该商品覆盖回正数，也以首个出错批次为准整次退回。"
+                    "现价与调价流水保持原样，本次退回不占用唯一一次成功撤销机会。"
                 )
                 rollback = {
                     "status": "rolled_back",
                     "batch_id": batch_id,
                     "title": batch["title"],
                     "message": message,
+                    # The negative products at the FIRST failing batch.  The
+                    # top-level field stays for existing clients/tests; the
+                    # structured first_error_batch carries the failing batch.
                     "negative_prices": negative,
+                    "first_error_batch": {
+                        "batch_id": error_batch_id,
+                        "title": error_batch_title,
+                        "negative_prices": negative,
+                    },
                     "current_prices_unchanged": True,
+                    "undo_quota_consumed": False,
                     "snapshot_batch_id": snapshot_batch_id,
                 }
                 attempt_id = db.record_attempt(
@@ -199,7 +227,12 @@ def undo_batch(
                 )
                 return {**rollback, "attempt_id": attempt_id}, 200
 
-            before = db.replay_prices(conn)
+            # Before and after must be derived from the SAME cutoff batch:
+            # ``before`` is the frozen ledger including the selected batch,
+            # ``after`` is the same cutoff with that batch skipped.
+            before = db.replay_prices(
+                conn, max_batch_id=snapshot_batch_id
+            )
             later = [
                 b for b in db.latest_batches_after(conn, batch_id)
                 if b["id"] > start_max_batch_id

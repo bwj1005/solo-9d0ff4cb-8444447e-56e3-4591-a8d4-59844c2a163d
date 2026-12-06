@@ -275,6 +275,86 @@ def negative_prices(prices: dict[int, int], product_rows: Iterable[sqlite3.Row])
     return result
 
 
+def replay_with_first_negative(
+    conn: sqlite3.Connection,
+    *,
+    max_batch_id: int | None = None,
+    exclude_batch_id: int | None = None,
+    product_rows: Iterable[sqlite3.Row] | None = None,
+) -> tuple[dict[int, int], dict[str, Any] | None]:
+    """Replay eligible committed batches in ledger order, one batch at a time.
+
+    Negativity is checked after **every batch boundary**.  The first batch that
+    leaves any product below zero is returned as ``first_failure`` together
+    with the negative products and their prices at that boundary::
+
+        {"batch_id": int, "title": str,
+         "negative_prices": [{"product_id", "sku", "name", "price_cents"}, ...]}
+
+    Replay still runs to the end so the caller receives the final prices as
+    well.  Checking at each boundary is essential for undo semantics: a later
+    ``set`` instruction can overwrite a transient negative (for example a
+    decrease that temporarily drives the lamp to -¥15.00, followed by a batch
+    that sets the lamp to ¥50.00), and that later repair must not hide the
+    earlier failure.
+
+    Returns ``(prices, first_failure)``; ``first_failure`` is ``None`` when no
+    batch boundary produces a negative price.  Each product appears at most
+    once per batch (``UNIQUE(batch_id, product_id)``), so a batch-boundary
+    check is exactly the per-batch check required by the undo flow.
+    """
+    rows = list(product_rows) if product_rows is not None else products(conn)
+    prices = {row["id"]: row["base_price_cents"] for row in rows}
+
+    where = ["b.status = 'committed'"]
+    params: list[Any] = []
+    if max_batch_id is not None:
+        where.append("b.id <= ?")
+        params.append(max_batch_id)
+    if exclude_batch_id is not None:
+        where.append("b.id != ?")
+        params.append(exclude_batch_id)
+
+    adjustment_rows = conn.execute(
+        f"""
+        SELECT b.id AS batch_id,
+               b.title AS batch_title,
+               a.product_id AS product_id,
+               a.op AS op,
+               a.value_cents AS value_cents
+        FROM batches b
+        JOIN adjustments a ON a.batch_id = b.id
+        WHERE {' AND '.join(where)}
+        ORDER BY b.id, a.id
+        """,
+        params,
+    ).fetchall()
+
+    first_failure: dict[str, Any] | None = None
+    index = 0
+    while index < len(adjustment_rows):
+        batch_id = adjustment_rows[index]["batch_id"]
+        batch_title = adjustment_rows[index]["batch_title"]
+        while (
+            index < len(adjustment_rows)
+            and adjustment_rows[index]["batch_id"] == batch_id
+        ):
+            row = adjustment_rows[index]
+            prices[row["product_id"]] = apply_adjustment(
+                prices[row["product_id"]], row["op"], row["value_cents"]
+            )
+            index += 1
+        if first_failure is None:
+            negatives = negative_prices(prices, rows)
+            if negatives:
+                first_failure = {
+                    "batch_id": batch_id,
+                    "title": batch_title,
+                    "negative_prices": negatives,
+                }
+    return prices, first_failure
+
+
 def default_title(title: Any) -> str:
     if title is None or not str(title).strip():
         return "手工调价 · " + datetime.now().strftime("%Y-%m-%d %H:%M:%S")

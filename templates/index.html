@@ -38,13 +38,36 @@
   {% if undo_result.status == 'rolled_back' %}
     <div class="result-detail">
       <span class="badge danger">整批退回</span>
-      现价与调价流水保持原样，未写回任何价格。
-      <ul class="neg-list">
-        {% for item in undo_result.negative_prices %}
-          <li>{{ item.name }}（{{ item.sku }}）重算后为
-            <strong class="neg">{{ item.price_cents | cents }}</strong></li>
-        {% endfor %}
-      </ul>
+      <p class="rollback-note">退回不改现价和调价流水，也不占用本库唯一一次成功撤销机会。</p>
+      {% set feb = undo_result.first_error_batch %}
+      {% if feb %}
+        <div class="first-error-batch">
+          <div class="first-error-title">
+            首个出错批次：<strong>#{{ feb.batch_id }}</strong>
+            《{{ feb.title }}》
+          </div>
+          <ul class="neg-list">
+            {% for item in feb.negative_prices %}
+              <li>
+                {{ item.name }}（{{ item.sku }}）在该批重算后为
+                <strong class="neg">{{ item.price_cents | cents }}</strong>
+              </li>
+            {% endfor %}
+          </ul>
+          <p class="muted small">
+            重算按批次顺序逐批校验：即使更晚的批次用「设为指定价」把负价覆盖回正数，
+            仍以第一个出错批次为准，整次撤销退回。
+          </p>
+        </div>
+      {% else %}
+        <ul class="neg-list">
+          {% for item in undo_result.negative_prices %}
+            <li>{{ item.name }}（{{ item.sku }}）重算后为
+              <strong class="neg">{{ item.price_cents | cents }}</strong></li>
+          {% endfor %}
+        </ul>
+      {% endif %}
+      <p class="muted small">重算截止批次：#{{ undo_result.snapshot_batch_id }}（撤销生效前已提交的批次均已按顺序纳入）。</p>
     </div>
   {% elif undo_result.status in ('success', 'cached') %}
     {% if undo_result.status == 'cached' %}

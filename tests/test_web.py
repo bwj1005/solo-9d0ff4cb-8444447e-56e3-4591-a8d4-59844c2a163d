@@ -75,6 +75,43 @@ def test_web_undo_rollback_message(web):
     assert all(b["status"] == "committed" for b in snapshot["batches"])
 
 
+def test_web_rollback_shows_first_error_batch_when_later_set_covers_negative(web):
+    """The page must name the first failing batch even if a later SET repairs
+    the final price (the original missed-negative bug)."""
+    client, _ = web
+    cover = client.post("/api/batches", json={
+        "title": "流水里后补的台灯设价",
+        "mode": "set", "product_ids": [5], "amount_cents": 5000,
+    })
+    assert cover.status_code == 201
+
+    api_resp = client.post("/api/undo/1")
+    assert api_resp.status_code == 200
+    body = api_resp.get_json()
+    assert body["status"] == "rolled_back"
+    feb = body["first_error_batch"]
+    assert feb["batch_id"] == 2
+    assert "促销回调" in feb["title"]
+    assert feb["negative_prices"][0] == {
+        "product_id": 5, "sku": "LMP-005", "name": "护眼台灯", "price_cents": -1500,
+    }
+    assert body["undo_quota_consumed"] is False
+
+    html = client.post("/undo/1").data.decode()
+    assert "首个出错批次" in html
+    assert "#2" in html
+    assert "后补录入 · 促销回调" in html
+    assert "护眼台灯" in html and "LMP-005" in html
+    assert "-¥15.00" in html
+    assert "不占用" in html
+
+    snapshot = state(client)
+    assert snapshot["undo_success_batch_id"] is None
+    assert all(b["status"] == "committed" for b in snapshot["batches"])
+    lamp = next(p for p in snapshot["products"] if p["id"] == 5)
+    assert lamp["current_price_cents"] == 5000
+
+
 def test_api_negative_batch_returns_422_or_400(web):
     client, _ = web
     resp = client.post("/api/batches", json={

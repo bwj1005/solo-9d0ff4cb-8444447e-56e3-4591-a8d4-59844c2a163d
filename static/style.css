@@ -146,6 +146,16 @@ fieldset.field { border: 1px solid var(--line); border-radius: 10px; padding: 10
 .result-blocked { border-color: rgba(255,107,107,.55); box-shadow: 0 0 0 1px rgba(255,107,107,.15) inset; }
 .result-message { margin: 0 0 12px; }
 .result-detail { background: rgba(255,107,107,.08); border: 1px solid rgba(255,107,107,.35); border-radius: 10px; padding: 10px 14px; font-size: 14px; }
+.rollback-note { margin: 8px 0 0; }
+.first-error-batch {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid rgba(255,107,107,.45);
+  background: rgba(15,23,42,.35);
+}
+.first-error-title { font-size: 14.5px; }
+.first-error-batch .neg-list { margin-top: 6px; }
 .neg-list { margin: 8px 0 0; padding-left: 20px; }
 
 .foot {
